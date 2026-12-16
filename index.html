@@ -281,8 +281,10 @@ const NOISE=new Set('CARD PAYMENT PAYMENTS TO FROM VIS VISA POS DD SO BGC FPO FP
 function mKey(s){return String(s||'').split(' · ')[0].toUpperCase().replace(/[^A-Z&.' ]+/g,' ').split(/\s+/).map(w=>w.replace(/^[.']+|[.']+$/g,'')).filter(w=>w.length>1&&!NOISE.has(w)).slice(0,2).join(' ')}
 
 // ---------- reference data ----------
-const TYPES={current:'Current account',savings:'Savings account',lisa:'Lifetime ISA',isa:'Cash ISA'};
-const isSav=a=>!!a&&a.type!=='current';
+const TYPES={current:'Current account',credit:'Credit card',savings:'Savings account',lisa:'Lifetime ISA',isa:'Cash ISA'};
+const isSav=a=>!!a&&['savings','lisa','isa'].includes(a.type);
+const isCard=a=>!!a&&a.type==='credit';
+const ORD={current:0,credit:1};
 const DEF_CATS=[['Shopping','#2f9e6e'],['Eating out','#e08a2c'],['Transport','#3a7bd5'],['Bills','#7a5cc7'],['Home','#a0784a'],['Subscriptions','#c2477f'],['Other shopping','#1f9fb4'],['Entertainment','#c9a014'],['Health','#d0544a'],['Personal care','#b06ab3'],['Gifts','#e0679a'],['Holidays','#2a9d8f'],['Cash','#6b7c78'],['Other','#8a9a96'],['Income','#087255']];
 const DEF_RULES=Object.entries({
 'Shopping':'TESCO,SAINSBURY,ASDA,ALDI,LIDL,MORRISON,WAITROSE,CO-OP,COOP,CO OP,ICELAND,OCADO,FARMFOODS,SPAR,M&S SIMPLY,M & S SIMPLY,MARKS&SPENCER,MARKS & SPENCER,BOOTHS,NISA,COSTCO',
@@ -337,8 +339,9 @@ const userRules=()=>Object.values(S.rules).sort((a,b)=>b.kw.length-a.kw.length);
 function ruleCat(desc){const d=U(desc);for(const r of userRules())if(hit(d,r.kw))return r.cat;for(const r of DEF_RULES)if(hit(d,r.kw))return r.cat;return''}
 function classify(t){
   const d=U(t.desc),dn=d.replace(/[^A-Z0-9]/g,'');
+  if(isCard(S.accounts[t.acc])&&t.amt>0&&/PAYMENT|THANK ?YOU|DIRECT DEBIT|PAYMT|RECEIVED|(^|[^A-Z])DD([^A-Z]|$)/.test(d))return{kind:'transfer',to:'',cat:''};
   for(const a of Object.values(S.accounts)){if(a.id===t.acc)continue;
-    const terms=[a.number,...String(a.match||'').split(',')].map(s=>String(s||'').trim()).filter(s=>s.replace(/[^A-Za-z0-9]/g,'').length>=3);
+    const terms=[isCard(a)&&String(a.number||'').length<6?'':a.number,...String(a.match||'').split(',')].map(s=>String(s||'').trim()).filter(s=>s.replace(/[^A-Za-z0-9]/g,'').length>=3);
     for(const term of terms){const tn=term.toUpperCase().replace(/[^A-Z0-9]/g,'');
       if(/^\d+$/.test(tn)?dn.includes(tn):hit(d,term))return{kind:'transfer',to:a.id,cat:''}}}
   if(t.amt>0)for(const p of Object.values(S.people)){const nm=String(p.name||'').trim();if(nm.length>=3&&hit(d,nm)&&(D.owed[p.id]?.out||0)>0.005)return{kind:'repay',person:p.id,cat:''}}
@@ -352,10 +355,16 @@ const savedOf=t=>t.kind==='transfer'&&isSav(S.accounts[t.to])&&!isSav(S.accounts
 // ---------- derived state ----------
 let D={A:[],T:[],P:[],B:[],G:[],bal:{},owed:{},owedTotal:0};
 function derive(){
-  const A=Object.values(S.accounts).sort((a,b)=>(a.type!=='current')-(b.type!=='current')||String(a.name).localeCompare(b.name));
+  const A=Object.values(S.accounts).sort((a,b)=>(ORD[a.type]??2)-(ORD[b.type]??2)||String(a.name).localeCompare(b.name));
   const T=Object.values(S.txns).sort((a,b)=>b.date.localeCompare(a.date)||(b.ts||0)-(a.ts||0));
   const bal={};for(const a of A)bal[a.id]=+a.opening||0;
   for(const t of T){if(bal[t.acc]!=null)bal[t.acc]+=t.amt;if(t.kind==='transfer'&&t.to&&bal[t.to]!=null&&isSav(S.accounts[t.to])&&!isSav(S.accounts[t.acc]))bal[t.to]-=t.amt}
+  // A payment to a card from a current account lowers what's owed, unless the card's own statement already shows that payment
+  const cardApply=new Set();
+  for(const c of A.filter(isCard)){const pool=T.filter(t=>t.acc===c.id&&t.kind==='transfer'&&t.amt>0).map(t=>({t,u:0}));
+    for(const t of T){if(t.kind!=='transfer'||t.to!==c.id||t.acc===c.id||t.amt>=0)continue;
+      const m=pool.find(q=>!q.u&&Math.abs(q.t.amt+t.amt)<0.005&&Math.abs(daysBetween(q.t.date,t.date))<=10);
+      if(m)m.u=1;else{cardApply.add(t.id);bal[c.id]-=t.amt}}}
   const P=Object.values(S.people).sort((a,b)=>String(a.name).localeCompare(b.name));
   const owed={};for(const p of P)owed[p.id]={items:[],repaid:0,out:0,repays:[]};
   for(let i=T.length-1;i>=0;i--){const t=T[i];
@@ -365,9 +374,9 @@ function derive(){
   for(const o of Object.values(owed)){let rem=o.repaid;
     for(const it of o.items){if(it.s.s){it.st='marked';continue}if(rem>=it.a-0.005){it.st='paid';rem-=it.a}else if(rem>0.005){it.st='part';it.left=it.a-rem;rem=0}else{it.st='owed';it.left=it.a}}
     o.out=r2(sum(o.items.filter(i=>!i.s.s).map(i=>i.a))-o.repaid);if(o.out>0)owedTotal+=o.out}
-  return{A,T,P,bal,owed,owedTotal,B:Object.values(S.budgets).sort((a,b)=>String(a.name).localeCompare(b.name)),G:Object.values(S.goals)}}
+  return{A,T,P,bal,owed,owedTotal,cardApply,B:Object.values(S.budgets).sort((a,b)=>String(a.name).localeCompare(b.name)),G:Object.values(S.goals)}}
 function nwAt(date){let v=0;for(const a of D.A)if(!a.openDate||a.openDate<=date)v+=+a.opening||0;
-  for(const t of D.T){if(t.date>date)continue;if(S.accounts[t.acc])v+=t.amt;if(t.kind==='transfer'&&isSav(S.accounts[t.to])&&!isSav(S.accounts[t.acc]))v-=t.amt}return v}
+  for(const t of D.T){if(t.date>date)continue;if(S.accounts[t.acc])v+=t.amt;if(t.kind==='transfer'&&isSav(S.accounts[t.to])&&!isSav(S.accounts[t.acc]))v-=t.amt;if(D.cardApply&&D.cardApply.has(t.id))v-=t.amt}return v}
 function mStats(k){let inc=0,sp=0,sv=0;for(const t of D.T){if(!t.date.startsWith(k))continue;inc+=incomeOf(t);sp+=spendOf(t);sv+=savedOf(t)}return{inc,sp,sv}}
 const bAmt=(b,key)=>+(b.over&&b.over[key]!=null?b.over[key]:b.amount)||0;
 function bInfo(b,key,from,to){const amt=bAmt(b,key);const list=D.T.filter(t=>t.date>=from&&t.date<=to&&t.kind==='normal'&&(b.cats||[]).includes(t.cat));
@@ -427,13 +436,13 @@ function rOverview(){
   </div>`}
 
 function renderHero(){
-  const cur=D.A.filter(a=>a.type==='current'),sav=D.A.filter(isSav);
-  const tc=sum(cur.map(a=>D.bal[a.id])),ts=sum(sav.map(a=>D.bal[a.id])),nw=tc+ts;
+  const cur=D.A.filter(a=>a.type==='current'),sav=D.A.filter(isSav),crd=D.A.filter(isCard);
+  const tc=sum(cur.map(a=>D.bal[a.id])),ts=sum(sav.map(a=>D.bal[a.id])),tcc=sum(crd.map(a=>D.bal[a.id])),nw=tc+ts+tcc;
   $('#nw').textContent=money(nw,0);
   const td=today(),cm=td.slice(0,7),pe=addD(cm+'-01',-1),ch=nw-nwAt(pe);
   $('#nwnote').textContent=!D.A.length?'Add an account to get started.':Math.abs(ch)<1?`About the same as at the end of ${mLong(pe.slice(0,7))}.`:`${ch>0?'Up':'Down'} ${money(Math.abs(ch),0)} since the end of ${mLong(pe.slice(0,7))}.`;
   const st=mStats(cm);
-  $('#figs').innerHTML=[['Current accounts',tc],['Savings & ISAs',ts],['Spent in '+mLong(cm),st.sp],['Owed to you',D.owedTotal]].map(([l,v])=>`<div><b>${money(v,0)}</b><span>${esc(l)}</span></div>`).join('');
+  $('#figs').innerHTML=[['Current accounts',tc],['Savings & ISAs',ts],...(crd.length?[['Owed on credit cards',-tcc]]:[]),['Spent in '+mLong(cm),st.sp],['Owed to you',D.owedTotal]].map(([l,v])=>`<div><b>${money(v,0)}</b><span>${esc(l)}</span></div>`).join('');
   let first=cm;for(const a of D.A)if(a.openDate&&a.openDate.slice(0,7)<first)first=a.openDate.slice(0,7);if(D.T.length&&D.T[D.T.length-1].date.slice(0,7)<first)first=D.T[D.T.length-1].date.slice(0,7);
   let k=addM(cm,-12);if(k<first)k=first;const labels=[],v=[];
   for(;k<cm;k=addM(k,1)){labels.push('End of '+mLabel(k));v.push(nwAt(monthEnd(k)))}
@@ -483,7 +492,7 @@ function rTx(){
   $('#txlist').innerHTML=!D.A.length?emptyState('Add an account first.','<button class="pri" data-act="add-acc">Add an account</button>'):!D.T.length?emptyState('No transactions yet. Upload a CSV statement from your bank, or add them one at a time.','<button class="pri" data-act="import">Upload statement</button> <button data-act="add-txn">Add by hand</button>'):!L.length?'<p class="mute">Nothing matches these filters.</p>':L.slice(0,txShow).map(txRow).join('')+(L.length>txShow?`<div class="row-b"><button data-act="more">Show ${Math.min(300,L.length-txShow)} more</button></div>`:'')}
 function txRow(t){
   const a=S.accounts[t.acc],sh=shareSum(t),tags=[];
-  if(t.kind==='transfer')tags.push(`<span class="tag">${t.amt<0?'To':'From'} ${esc(S.accounts[t.to]?.name||'another of my accounts')}</span>`);
+  if(t.kind==='transfer')tags.push(isCard(a)&&t.amt>0&&!t.to?'<span class="tag">Card payment received</span>':`<span class="tag">${t.amt<0?'To':'From'} ${esc(S.accounts[t.to]?.name||'another of my accounts')}</span>`);
   if(t.kind==='repay')tags.push(`<span class="tag ok">Paid back by ${esc(S.people[t.person]?.name||'someone')}</span>`);
   if(t.kind==='interest')tags.push('<span class="tag ok">Interest</span>');if(t.kind==='bonus')tags.push('<span class="tag ok">Government bonus</span>');if(t.kind==='adjust')tags.push('<span class="tag">Balance correction</span>');
   for(const s of t.shares||[])tags.push(`<span class="tag ${s.s?'ok':'owe'}">${money(s.a)} for ${esc(S.people[s.p]?.name||'someone')}${s.s?' · paid back':''}</span>`);
@@ -501,13 +510,16 @@ function rAcc(){
       extra=`<div class="row"><span class="mute">Paid in this tax year (net)</span><span class="num">${money(paid,0)}</span></div><div class="row"><span class="mute">Interest this tax year</span><span class="num">${money(intr)}</span></div>`;
       if(a.type==='lisa'){const c=Math.max(0,paid);extra+=`<div class="bud"><div class="bt"><span>£4,000 yearly allowance</span><span class="num">${money(Math.min(c,4000),0)} used</span></div><div class="bar"><i style="width:${Math.min(100,c/40)}%;background:var(--good)"></i></div><div class="bs mute">Earns about ${money(Math.min(c,4000)*0.25)} government bonus${c>4000?' · you\'ve paid in more than the allowance':''}</div></div>`}
       extra+=mv.slice(0,5).map(t=>{const v=t.acc===a.id?t.amt:-t.amt;return`<div class="row sm"><span>${t.acc===a.id?`<button class="lnk" data-act="edit-txn" data-id="${t.id}">${esc(t.desc)}</button>`:'From '+esc(S.accounts[t.acc]?.name||'')} <span class="mute">${dLabel(t.date)}</span></span><span class="num${v>0?' pos':''}">${v>0?'+':''}${money(v)}</span></div>`}).join('')}
+    else if(isCard(a)){const paid=sum(D.T.filter(t=>t.kind==='transfer'&&t.to===a.id&&t.acc!==a.id&&t.date>=today().slice(0,7)+'-01').map(t=>-t.amt));const sp=sum(D.T.filter(t=>t.acc===a.id&&t.kind==='normal'&&t.date>=today().slice(0,7)+'-01').map(spendOf));
+      extra=`<div class="row"><span class="mute">Spent on it this month</span><span class="num">${money(sp)}</span></div><div class="row"><span class="mute">Paid off this month</span><span class="num">${money(paid)}</span></div>`}
     else{const last=mv[0];extra=`<div class="row"><span class="mute">Transactions</span><span class="num">${mv.length}</span></div><div class="row"><span class="mute">Latest</span><span>${last?dLabel(last.date)+' '+last.date.slice(0,4):'—'}</span></div>`}
-    return`<div class="card"><p class="mute sm" style="margin:0">${TYPES[a.type]||'Account'}${a.number?' · ending '+esc(String(a.number).slice(-4)):''}${isSav(a)&&a.rate?' · '+esc(a.rate)+'% AER':''}</p><h3 style="margin:4px 0 2px">${esc(a.name)}</h3><div class="big num" style="font-size:40px;margin:8px 0 12px">${money(b)}</div>${extra}
+    return`<div class="card"><p class="mute sm" style="margin:0">${TYPES[a.type]||'Account'}${a.number?' · ending '+esc(String(a.number).slice(-4)):''}${isSav(a)&&a.rate?' · '+esc(a.rate)+'% AER':''}</p><h3 style="margin:4px 0 2px">${esc(a.name)}</h3><div class="big num" style="font-size:40px;margin:8px 0 12px">${isCard(a)?(b<=0.005?money(-b)+' <span class="sm mute" style="font-size:16px">owed</span>':money(b)+' <span class="sm mute" style="font-size:16px">in credit</span>'):money(b)}</div>${extra}
       <div class="row-b">${isSav(a)?`<button class="pri" data-act="add-int" data-id="${a.id}">Add interest</button>`:`<button class="pri" data-act="import" data-id="${a.id}">Upload statement</button><button data-act="add-txn" data-id="${a.id}">Add</button>`}<button data-act="setbal" data-id="${a.id}">Set balance</button><button data-act="edit-acc" data-id="${a.id}">Edit</button></div></div>`};
-  const cur=D.A.filter(a=>a.type==='current'),sav=D.A.filter(isSav);
-  el.innerHTML=`<div class="vh"><h2>Accounts</h2><button class="pri" data-act="add-acc">+ Add account</button><p>Upload statements for your current accounts. Savings and ISA balances update from the money you move in and out of them, so you only add interest and bonuses there.</p></div>
+  const cur=D.A.filter(a=>a.type==='current'),sav=D.A.filter(isSav),crd=D.A.filter(isCard);
+  el.innerHTML=`<div class="vh"><h2>Accounts</h2><button class="pri" data-act="add-acc">+ Add account</button><p>Upload statements for your current accounts and credit cards. Card payments from your current account aren't counted as spending — the card purchases are. Savings and ISA balances update from the money you move in and out of them, so you only add interest and bonuses there.</p></div>
   ${D.A.length?'':emptyState('No accounts yet.','<button class="pri" data-act="add-acc">Add your first account</button>')}
   ${cur.length?`<h3>Current accounts · ${money(sum(cur.map(a=>D.bal[a.id])),0)}</h3><div class="grid" style="margin-bottom:28px">${cur.map(card).join('')}</div>`:''}
+  ${crd.length?`<h3>Credit cards · ${(o=>o>=0?money(o,0)+' owed':money(-o,0)+' in credit')(-sum(crd.map(a=>D.bal[a.id])))}</h3><div class="grid" style="margin-bottom:28px">${crd.map(card).join('')}</div>`:''}
   ${sav.length?`<h3>Savings &amp; ISAs · ${money(sum(sav.map(a=>D.bal[a.id])),0)}</h3><div class="grid">${sav.map(card).join('')}</div>`:''}`}
 
 // ----- budgets view -----
@@ -608,7 +620,7 @@ async function addRule(kw,cat){kw=String(kw).trim().toUpperCase();if(!kw||!cat)r
   const ch=Object.values(S.txns).filter(t=>t.kind==='normal'&&!t.man&&t.cat!==cat&&hit(U(t.desc),kw)).map(t=>({...t,cat}));await many('txns',ch);
   toast(`Rule saved${ch.length?` — ${ch.length} other transaction${ch.length>1?'s':''} updated`:''}`)}
 
-const KINDS={cur:[['normal','Spending or income'],['transfer','Move between my own accounts'],['repay','Someone paying me back'],['adjust','Balance correction']],sav:[['interest','Interest'],['bonus','Government bonus (Lifetime ISA)'],['adjust','Balance correction']]};
+const KINDS={card:[['normal','Spending or refund'],['transfer','Payment to this card from my account'],['adjust','Balance correction']],cur:[['normal','Spending or income'],['transfer','Move between my own accounts'],['repay','Someone paying me back'],['adjust','Balance correction']],sav:[['interest','Interest'],['bonus','Government bonus (Lifetime ISA)'],['adjust','Balance correction']]};
 function openTxn(id,pre={}){
   const first=D.A.find(a=>a.type==='current')||D.A[0];if(!first){openAccount();return}
   const o=id?S.txns[id]:null;if(id&&!o)return;
@@ -629,10 +641,10 @@ function openTxn(id,pre={}){
    <div class="acts">${o?'<button type="button" class="del" id="m-del">Delete</button>':''}<button type="button" data-act="close">Cancel</button><button class="pri">Save</button></div></form>`,()=>{
     const ks=$('#m-kind');let kk=t.kind;
     const upd=()=>{const k=ks.value;$('#w-to').hidden=k!=='transfer';$('#w-per').hidden=k!=='repay';$('#w-cat').hidden=k!=='normal';if(k==='repay')$('#m-dir').value='in';$('#w-sh').hidden=!(k==='normal'&&$('#m-dir').value==='out')};
-    const setK=()=>{const a=S.accounts[$('#m-acc').value];const L=isSav(a)?KINDS.sav.filter(k=>k[0]!=='bonus'||a.type==='lisa'):KINDS.cur;const c=ks.value||kk;
+    const setK=()=>{const a=S.accounts[$('#m-acc').value];const L=isSav(a)?KINDS.sav.filter(k=>k[0]!=='bonus'||a.type==='lisa'):isCard(a)?KINDS.card:KINDS.cur;const c=ks.value||kk;
       ks.innerHTML=L.map(([v,l])=>`<option value="${v}">${l}</option>`).join('');ks.value=L.some(k=>k[0]===c)?c:L[0][0];
       $('#m-to').innerHTML=D.A.filter(x=>x.id!==a?.id).map(x=>`<option value="${x.id}"${x.id===t.to?' selected':''}>${esc(x.name)}</option>`).join('')+`<option value=""${o&&o.kind==='transfer'&&!o.to?' selected':''}>An account not in this app</option>`;
-      if(isSav(a)&&!o)$('#m-dir').value='in';upd()};
+      if(isSav(a)&&!o)$('#m-dir').value='in';if(isCard(a)&&!o)$('#m-dir').value=ks.value==='transfer'?'in':'out';upd()};
     const drawSh=()=>{$('#m-sh').innerHTML=sh.map((s,i)=>`<div class="shr"><input list="m-pl" placeholder="Name" data-i="${i}" data-f="name" value="${esc(s.name)}" aria-label="Who for"><input type="number" step="0.01" min="0" inputmode="decimal" placeholder="£" data-i="${i}" data-f="a" value="${s.a||''}" aria-label="Their share"><label class="chk"><input type="checkbox" data-i="${i}" data-f="s"${s.s?' checked':''}> Paid back</label><button type="button" class="x" data-x="${i}" aria-label="Remove">×</button></div>`).join('')};
     const onSh=e=>{const i=e.target.dataset.i,f=e.target.dataset.f;if(i==null||!f)return;sh[i][f]=f==='s'?e.target.checked:f==='a'?+e.target.value:e.target.value};
     $('#m-sh').addEventListener('input',onSh);$('#m-sh').addEventListener('change',onSh);
@@ -663,27 +675,33 @@ function openAccount(id){
   const a=id?S.accounts[id]:{type:'current',opening:0,openDate:today()};
   modal(id?'Edit account':'Add an account',`<form class="f" id="m-f">
    <div class="f2"><label>Name<input id="m-name" value="${esc(a.name||'')}" placeholder="e.g. Everyday account"></label><label>Type<select id="m-type">${Object.entries(TYPES).map(([v,l])=>`<option value="${v}"${a.type===v?' selected':''}>${l}</option>`).join('')}</select></label></div>
-   <div class="f2"><label>Balance at the start (£)<input id="m-open" type="number" step="0.01" inputmode="decimal" value="${a.opening??0}"></label><label>On<input id="m-od" type="date" value="${esc(a.openDate||today())}"></label></div>
+   <div class="f2"><label><span id="m-ol">Balance at the start (£)</span><input id="m-open" type="number" step="0.01" inputmode="decimal" value="${isCard(a)?r2(-(a.opening||0)):a.opening??0}"></label><label>On<input id="m-od" type="date" value="${esc(a.openDate||today())}"></label></div>
    <p class="mute sm" id="m-oh"></p>
-   <div class="f2"><label>Sort code<input id="m-sort" inputmode="numeric" value="${esc(a.sort||'')}" placeholder="Optional"></label><label>Account number<input id="m-num" inputmode="numeric" value="${esc(a.number||'')}"></label></div>
+   <div class="f2"><label id="w-sort">Sort code<input id="m-sort" inputmode="numeric" value="${esc(a.sort||'')}" placeholder="Optional"></label><label><span id="m-nl">Account number</span><input id="m-num" inputmode="numeric" value="${esc(a.number||'')}"></label></div>
    <label>Other words that identify it in your statements<input id="m-match" value="${esc(a.match||'')}" placeholder="e.g. MONEYBOX, LISA"></label>
-   <p class="mute sm">When a payment on your current account mentions this account's number or any of these words (separate with commas), it's treated as moving your own money — not spending or income.</p>
+   <p class="mute sm" id="m-mh">When a payment on your current account mentions this account's number or any of these words (separate with commas), it's treated as moving your own money — not spending or income.</p>
    <label id="w-rate">Interest rate (AER %)<input id="m-rate" type="number" step="0.01" inputmode="decimal" value="${esc(a.rate??'')}" placeholder="e.g. 4.1"></label>
    <div class="acts">${id?'<button type="button" class="del" id="m-del">Delete account</button>':''}<button type="button" data-act="close">Cancel</button><button class="pri">Save</button></div></form>`,()=>{
-    const upd=()=>{const s=$('#m-type').value!=='current';$('#w-rate').hidden=!s;$('#m-oh').textContent=s?'The balance on that date. After that, money you move in from your current account and any interest you add keep it up to date.':'The balance just before the first transaction you\'ll add. If your statement has a balance column, uploading it sets this for you.'};
+    const upd=()=>{const ty=$('#m-type').value,s=!['current','credit'].includes(ty),cc=ty==='credit';$('#w-rate').hidden=!s;$('#w-sort').hidden=cc;
+      $('#m-ol').textContent=cc?'Amount owed at the start (£)':'Balance at the start (£)';$('#m-nl').textContent=cc?'Last 4 digits of the card (optional)':'Account number';
+      $('#m-match').placeholder=cc?'e.g. BARCLAYCARD, AMEX, CAPITAL ONE':'e.g. MONEYBOX, LISA';
+      $('#m-mh').textContent=cc?'When a payment on your current account contains any of these words (separate with commas), it\'s treated as paying off this card, not spending. Check how your bank describes your card payments.':'When a payment on your current account mentions this account\'s number or any of these words (separate with commas), it\'s treated as moving your own money — not spending or income.';
+      if(cc){$('#m-oh').textContent='What you owed on that date — use 0 if you\'ll upload the card\'s statements from the start. If a statement has a balance column, uploading it sets this for you.';return}
+      $('#m-oh').textContent=s?'The balance on that date. After that, money you move in from your current account and any interest you add keep it up to date.':'The balance just before the first transaction you\'ll add. If your statement has a balance column, uploading it sets this for you.'};
     $('#m-type').onchange=upd;upd();
     if(id)$('#m-del').onclick=async()=>{if(await ask(`Delete ${a.name} and its ${Object.values(S.txns).filter(t=>t.acc===id).length} transactions?`,'Delete',1)){await many('txns',Object.values(S.txns).filter(t=>t.acc===id),1);del('accounts',id)}};
     $('#m-f').onsubmit=async e=>{e.preventDefault();const name=$('#m-name').value.trim();if(!name){toast('Give the account a name',1);return}
-      const n={...a,id:a.id||nid(),name,type:$('#m-type').value,opening:r2($('#m-open').value),openDate:$('#m-od').value||today(),sort:$('#m-sort').value.trim(),number:$('#m-num').value.replace(/\s/g,''),match:$('#m-match').value.trim(),rate:$('#m-rate').value===''?null:+$('#m-rate').value};
+      const n={...a,id:a.id||nid(),name,type:$('#m-type').value,opening:$('#m-type').value==='credit'?-r2($('#m-open').value):r2($('#m-open').value),openDate:$('#m-od').value||today(),sort:$('#m-sort').value.trim(),number:$('#m-num').value.replace(/\s/g,''),match:$('#m-match').value.trim(),rate:$('#m-rate').value===''?null:+$('#m-rate').value};
       closeModal();await put('accounts',n);
       const ch=Object.values(S.txns).filter(t=>t.acc!==n.id&&!t.man&&t.kind==='normal').map(t=>({t,c:classify(t)})).filter(x=>x.c.kind==='transfer'&&x.c.to===n.id).map(x=>({...x.t,...x.c}));
       if(ch.length){await many('txns',ch);toast(`${ch.length} existing payment${ch.length>1?'s':''} marked as moving money to or from ${name}`)}
-      else if(!id&&n.type==='current')toast('Account added',0,{label:'Upload a statement',fn:()=>openImport(n.id)})};
+      else if(!id&&!isSav(n))toast('Account added',0,{label:'Upload a statement',fn:()=>openImport(n.id)})};
   })}
 
 function openSetBal(id){const a=S.accounts[id];if(!a)return;
-  modal('Set the balance',`<form class="f" id="m-f"><p>The app shows <b>${money(D.bal[id])}</b> for ${esc(a.name)}. If your bank shows something different, enter it and a correction will be added for the difference. Corrections don't count as spending or income.</p><label>Actual balance today (£)<input id="m-v" type="number" step="0.01" inputmode="decimal" value="${r2(D.bal[id])}"></label><div class="acts"><button type="button" data-act="close">Cancel</button><button class="pri">Save</button></div></form>`,()=>{
-    $('#m-f').onsubmit=e=>{e.preventDefault();const d=r2(+$('#m-v').value-D.bal[id]);closeModal();if(Math.abs(d)<0.005){toast('Already matches');return}
+  const cc=isCard(a),sg=cc?-1:1;
+  modal('Set the balance',`<form class="f" id="m-f"><p>The app shows <b>${money(sg*D.bal[id])}</b>${cc?' owed':''} for ${esc(a.name)}. If your bank shows something different, enter it and a correction will be added for the difference. Corrections don't count as spending or income.</p><label>${cc?'Amount you owe today':'Actual balance today'} (£)<input id="m-v" type="number" step="0.01" inputmode="decimal" value="${r2(sg*D.bal[id])}"></label><div class="acts"><button type="button" data-act="close">Cancel</button><button class="pri">Save</button></div></form>`,()=>{
+    $('#m-f').onsubmit=e=>{e.preventDefault();const d=r2(sg*+$('#m-v').value-D.bal[id]);closeModal();if(Math.abs(d)<0.005){toast('Already matches');return}
       put('txns',{id:nid(),acc:id,date:today(),desc:'Balance correction',amt:d,kind:'adjust',cat:'',src:'manual',man:true,ts:Date.now()})}})}
 
 function openBudget(id,key){
@@ -766,8 +784,8 @@ function build(data,m){const out=[];for(const r of data){const date=parseDate(r[
 const dk=t=>t.acc+'|'+t.date+'|'+Math.round(t.amt*100)+'|'+U(t.desc).replace(/[^A-Z0-9]/g,'');
 
 function openImport(accId){
-  const cur=D.A.filter(a=>a.type==='current');
-  if(!cur.length){modal('Upload a bank statement','<p>First add the current account this statement belongs to. Savings and ISA accounts don\'t need statements — they update from the money you move in and out from your current account.</p><div class="acts"><button data-act="close">Cancel</button><button class="pri" data-act="add-acc">Add account</button></div>');return}
+  const cur=D.A.filter(a=>!isSav(a));
+  if(!cur.length){modal('Upload a bank statement','<p>First add the current account or credit card this statement belongs to. Savings and ISA accounts don\'t need statements — they update from the money you move in and out from your current account.</p><div class="acts"><button data-act="close">Cancel</button><button class="pri" data-act="add-acc">Add account</button></div>');return}
   const st={};
   modal('Upload a bank statement',`<div class="f">
    <label>Statement for<select id="m-acc">${cur.map(a=>`<option value="${a.id}"${a.id===accId?' selected':''}>${esc(a.name)}</option>`).join('')}</select></label>
@@ -778,7 +796,7 @@ function openImport(accId){
       if(/<STMTTRN>/i.test(txt)){st.rows=parseOFX(txt);$('#m-map').innerHTML=st.rows.length?`<p class="mute sm">Read ${st.rows.length} transactions.</p>`:'<p class="bad">No transactions found in that file.</p>';if(st.rows.length)review();return}
       const rows=parseCSV(txt);if(!rows.length){$('#m-map').innerHTML='<p class="bad">That file looks empty.</p>';return}
       const hi=rows.slice(0,15).findIndex(r=>r.filter(Boolean).length>=3&&r.some(c=>/date/i.test(c)));
-      const w=Math.max(...rows.map(r=>r.length));st.H=hi>=0?rows[hi]:Array.from({length:w},(_,i)=>'Column '+(i+1));st.data=rows.slice(hi+1);st.map=guess(st.H,st.data);mapUI()};
+      const w=Math.max(...rows.map(r=>r.length));st.H=hi>=0?rows[hi]:Array.from({length:w},(_,i)=>'Column '+(i+1));st.data=rows.slice(hi+1);st.map=guess(st.H,st.data);if(isCard(S.accounts[$('#m-acc').value])){const r=build(st.data,st.map);if(r.length&&r.filter(x=>x.amt>0).length>r.length/2)st.map.flip=true}mapUI()};
     $('#m-acc').onchange=()=>{if($('#m-rev').innerHTML)review()}});
   function mapUI(){const H=st.H,m=st.map,ex=st.data[0]||[];
     const sel=(k,label,opt)=>`<label>${label}<select data-k="${k}"><option value="-1">${opt?'— none —':'— choose —'}</option>${H.map((h,i)=>`<option value="${i}"${m[k]===i?' selected':''}>${esc(h||'Column '+(i+1))}${ex[i]?' (e.g. '+esc(String(ex[i]).slice(0,22))+')':''}</option>`).join('')}</select></label>`;
@@ -787,7 +805,7 @@ function openImport(accId){
      <label class="chk"><input type="checkbox" data-k="flip"${m.flip?' checked':''}> Money out shows as positive in this file (flip signs)</label><div id="m-pv"></div>`;
     $('#m-map').onchange=e=>{const k=e.target.dataset.k;if(!k)return;m[k]=k==='flip'?e.target.checked:k==='order'?e.target.value:+e.target.value;$('#m-rev').innerHTML='';pv()};pv()}
   function pv(){st.rows=build(st.data,st.map);const skip=st.data.length-st.rows.length;
-    $('#m-pv').innerHTML=st.rows.length?`<div class="pv">${st.rows.slice(0,5).map(r=>`<div class="pvr"><span class="num">${r.date}</span><span>${esc(r.desc)}</span><span class="num${r.amt>0?' pos':''}">${money(r.amt)}</span></div>`).join('')}</div><p class="mute sm">${st.rows.length} transactions read${skip?` · ${skip} row${skip>1?'s':''} skipped with no date or amount`:''}. Money out should show as negative.</p><div class="acts"><button class="pri" id="m-next">Review import</button></div>`:'<p class="bad">No transactions could be read with these columns — check Date and the amount columns.</p>';
+    $('#m-pv').innerHTML=st.rows.length?`<div class="pv">${st.rows.slice(0,5).map(r=>`<div class="pvr"><span class="num">${r.date}</span><span>${esc(r.desc)}</span><span class="num${r.amt>0?' pos':''}">${money(r.amt)}</span></div>`).join('')}</div><p class="mute sm">${st.rows.length} transactions read${skip?` · ${skip} row${skip>1?'s':''} skipped with no date or amount`:''}. Money out should show as negative${isCard(S.accounts[$('#m-acc').value])?' — for a card, purchases are money out and payments to the card are money in':''}.</p><div class="acts"><button class="pri" id="m-next">Review import</button></div>`:'<p class="bad">No transactions could be read with these columns — check Date and the amount columns.</p>';
     const b=$('#m-next');if(b)b.onclick=review}
   function review(){
     const acc=$('#m-acc').value,a=S.accounts[acc],rows=st.rows||[];if(!rows.length)return;
@@ -797,7 +815,7 @@ function openImport(accId){
     rows.forEach((r,i)=>{const k=dk({acc,...r});if(have[k]){have[k]--;dup++;return}const t={id:nid(),acc,date:r.date,desc:r.desc,amt:r.amt,src:'import',ts:now+(rev?rows.length-i:i)};Object.assign(t,classify(t));add.push(t)});
     const tr=add.filter(t=>t.kind==='transfer').length,rp=add.filter(t=>t.kind==='repay').length,unc=add.filter(t=>t.kind==='normal'&&!t.cat).length;
     const hasTx=D.T.some(t=>t.acc===acc);const e=rev?rows[rows.length-1]:rows[0],l=rev?rows[0]:rows[rows.length-1];
-    const open=!hasTx&&e.bal!=null?{v:r2(e.bal-e.amt),d:addD(e.date,-1)}:null;
+    const sbal=x=>x==null?null:isCard(a)?-Math.abs(x):x;const open=!hasTx&&e.bal!=null?{v:r2(sbal(e.bal)-e.amt),d:addD(e.date,-1)}:null;
     const after=v=>(v!=null?v:(+a.opening||0)+sum(D.T.filter(t=>t.acc===acc).map(t=>t.amt)))+sum(add.map(t=>t.amt));
     $('#m-rev').innerHTML=`<h3 style="margin-top:10px">Ready to import</h3><ul class="sum">
       <li><b>${add.length}</b> new transaction${add.length===1?'':'s'}${dup?` · ${dup} already imported and skipped`:''}</li>
@@ -807,7 +825,7 @@ function openImport(accId){
       ${l.bal!=null?`<p class="mute sm" id="m-chk"></p>`:''}
       ${!D.A.some(isSav)?'<p class="mute sm">Tip: add your savings accounts (with their account numbers) before importing, so transfers to them aren\'t counted as spending. You can also add them later and they\'ll be picked up.</p>':''}
       <div class="acts"><button type="button" data-act="close">Cancel</button><button class="pri" id="m-go"${add.length?'':' disabled'}>Import ${add.length}</button></div>`;
-    const chk=()=>{const el=$('#m-chk');if(!el)return;const ob=open&&$('#m-open')?.checked?open.v:null;const v=after(ob);el.textContent=Math.abs(v-l.bal)<0.01?`After importing, the balance will match your statement: ${money(l.bal)}.`:`After importing, the app will show ${money(v)} but the statement ends on ${money(l.bal)}. You can fix this afterwards with Set balance.`};
+    const chk=()=>{const el=$('#m-chk');if(!el)return;const ob=open&&$('#m-open')?.checked?open.v:null;const v=after(ob);const lb=sbal(l.bal);el.textContent=Math.abs(v-lb)<0.01?`After importing, the balance will match your statement: ${money(lb)}.`:`After importing, the app will show ${money(v)} but the statement ends on ${money(lb)}. You can fix this afterwards with Set balance.`};
     chk();$('#m-open')&&($('#m-open').onchange=chk);
     $('#m-go').onclick=async()=>{$('#m-go').disabled=true;const useOpen=open&&$('#m-open')?.checked;closeModal();
       if(useOpen)await put('accounts',{...a,opening:open.v,openDate:open.d});
