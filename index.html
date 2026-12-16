@@ -75,7 +75,7 @@ input[type=checkbox]{width:20px;min-height:20px;height:20px;accent-color:var(--b
     <div><svg id="nwchart" role="img" aria-label="Net worth over the last year"></svg><p class="cout" id="nwout"></p></div>
   </div>
   <nav class="wrap tabs scroll" id="tabs" aria-label="Sections">
-    <a href="#overview">Overview</a><a href="#payday">Payday</a><a href="#transactions">Transactions</a><a href="#accounts">Accounts</a><a href="#budgets">Budgets</a><a href="#owed">Owed</a><a href="#forecast">Forecast</a><a href="#setup">Rules &amp; data</a>
+    <a href="#overview">Overview</a><a href="#payday">Payday</a><a href="#transactions">Transactions</a><a href="#accounts">Accounts</a><a href="#budgets">Budgets</a><a href="#owed">Owed</a><a href="#expenses">Expenses</a><a href="#forecast">Forecast</a><a href="#setup">Rules &amp; data</a>
   </nav>
 </header>
 <div class="demo" id="demo" hidden><div class="wrap"><p>You're looking at sample data so you can explore. Nothing here is saved.</p><button data-act="start-own">Start with my own data</button></div></div>
@@ -167,6 +167,7 @@ main{padding-bottom:80px}
 <section id="v-accounts" class="view" hidden></section>
 <section id="v-budgets" class="view" hidden></section>
 <section id="v-owed" class="view" hidden></section>
+<section id="v-expenses" class="view" hidden></section>
 
 <style>
 .fcg{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2.3fr);gap:20px;margin-bottom:20px}
@@ -354,13 +355,16 @@ function classify(t){
     const terms=[isCard(a)&&String(a.number||'').length<6?'':a.number,...String(a.match||'').split(',')].map(s=>String(s||'').trim()).filter(s=>s.replace(/[^A-Za-z0-9]/g,'').length>=3);
     for(const term of terms){const tn=term.toUpperCase().replace(/[^A-Z0-9]/g,'');
       if(/^\d+$/.test(tn)?dn.includes(tn):hit(d,term))return{kind:'transfer',to:a.id,cat:''}}}
+  if(t.amt>0&&!isSav(S.accounts[t.acc])&&/EXPENSE|(^|[^A-Z])EXPS?([^A-Z]|$)/.test(d))return{kind:'expenses',cat:''};
   if(t.amt<0&&!isCard(S.accounts[t.acc]))for(const p of Object.values(S.people)){const nm=String(p.name||'').trim();if(nm.length>=3&&hit(d,nm)&&(D.owed[p.id]?.mine||0)>0.005)return{kind:'payback',person:p.id,cat:''}}
   if(t.amt>0)for(const p of Object.values(S.people)){const nm=String(p.name||'').trim();if(nm.length>=3&&hit(d,nm)&&(D.owed[p.id]?.out||0)>0.005)return{kind:'repay',person:p.id,cat:''}}
   const c=ruleCat(t.desc);return{kind:'normal',cat:c||(t.amt>0?'Income':'')}}
 const shareSum=t=>sum((t.shares||[]).map(s=>s.a));
-const myAmt=t=>t.amt<0?t.amt+shareSum(t):t.amt;
+const workOf=t=>t.work&&t.amt<0?+t.work.a||0:0;
+const myAmt=t=>t.amt<0?t.amt+shareSum(t)+workOf(t):t.amt;
+const expInOf=t=>t.kind==='expenses'?t.amt:0;
 const spendOf=t=>t.kind==='iou'?(t.cat&&!t.s?-t.amt:0):t.kind!=='normal'?0:t.amt<0?-myAmt(t):(t.cat&&t.cat!=='Income'?-t.amt:0);
-const incomeOf=t=>t.kind==='normal'&&t.amt>0&&(!t.cat||t.cat==='Income')?t.amt:0;
+const incomeOf=t=>t.kind==='normal'&&t.amt>0&&(!t.cat||t.cat==='Income')?t.amt-expInOf(t):0;
 const savedOf=t=>t.kind==='transfer'&&isSav(S.accounts[t.to])&&!isSav(S.accounts[t.acc])?-t.amt:0;
 
 // ---------- derived state ----------
@@ -395,7 +399,15 @@ function derive(){
     o.out=r2(sum(o.items.filter(i=>!i.s.s).map(i=>i.a))-o.repaid);if(o.out>0)owedTotal+=o.out;
     let pr=o.paid;for(const it of o.ious){if(it.t.s){it.st='marked';continue}if(pr>=it.a-0.005){it.st='paid';pr-=it.a}else if(pr>0.005){it.st='part';it.left=it.a-pr;pr=0}else{it.st='owed';it.left=it.a}}
     o.mine=r2(sum(o.ious.filter(i=>!i.t.s).map(i=>i.a))-o.paid);if(o.mine>0)oweTotal+=o.mine}
-  return{A,T,P,bal,owed,owedTotal,oweTotal,cardApply,B:Object.values(S.budgets).sort((a,b)=>String(a.name).localeCompare(b.name)),G:Object.values(S.goals)}}
+  // work expenses: payments from work go to linked expenses first, then claimed ones (oldest claim first), then the rest
+  const X=T.filter(t=>workOf(t)>0).reverse().map(t=>({t,a:workOf(t),paid:0,from:[]}));
+  const XR=T.filter(t=>expInOf(t)>0).reverse();let pool=0;
+  for(const r of XR){let left=expInOf(r);for(const l of r.wlinks||[]){const x=X.find(i=>i.t.id===l.t);if(!x||x.t.work.st==='paid')continue;const v=Math.min(x.a-x.paid,left);if(v>0.004){x.paid+=v;left-=v;x.from.push({r,v})}}pool+=left}
+  const ord=X.filter(x=>x.t.work.st!=='paid').sort((a,b)=>((a.t.work.st==='claimed'?0:1)-(b.t.work.st==='claimed'?0:1))||String(a.t.work.cd||a.t.date).localeCompare(b.t.work.cd||b.t.date)||a.t.date.localeCompare(b.t.date));
+  for(const x of ord){const v=Math.min(pool,x.a-x.paid);if(v>0.004){x.paid+=v;pool-=v;x.from.push({r:null,v})}}
+  for(const x of X){x.left=x.t.work.st==='paid'?0:r2(x.a-x.paid);x.st=x.t.work.st==='paid'?'marked':x.left<=0.005?'paid':x.t.work.st==='claimed'?'claimed':'todo'}
+  const xToClaim=sum(X.filter(x=>x.st==='todo').map(x=>x.left)),xWaiting=sum(X.filter(x=>x.st==='claimed').map(x=>x.left));
+  return{X,XR,xToClaim,xWaiting,xExtra:r2(pool),A,T,P,bal,owed,owedTotal,oweTotal,cardApply,B:Object.values(S.budgets).sort((a,b)=>String(a.name).localeCompare(b.name)),G:Object.values(S.goals)}}
 function nwAt(date){let v=0;for(const a of D.A)if(!a.openDate||a.openDate<=date)v+=+a.opening||0;
   for(const t of D.T){if(t.date>date)continue;if(S.accounts[t.acc])v+=t.amt;if(t.kind==='transfer'&&isSav(S.accounts[t.to])&&!isSav(S.accounts[t.acc]))v-=t.amt;if(D.cardApply&&D.cardApply.has(t.id))v-=t.amt}return v}
 function mStats(k){let inc=0,sp=0,sv=0;for(const t of D.T){if(!t.date.startsWith(k))continue;inc+=incomeOf(t);sp+=spendOf(t);sv+=savedOf(t)}return{inc,sp,sv}}
@@ -407,7 +419,7 @@ function bInfo(b,key,from,to){const amt=bAmt(b,key);const list=D.T.filter(t=>t.d
 
 // ---------- rendering ----------
 let raf=0;function soon(){if(!raf)raf=requestAnimationFrame(()=>{raf=0;render()})}
-const VIEWS=['overview','payday','transactions','accounts','budgets','owed','forecast','setup'];
+const VIEWS=['overview','payday','transactions','accounts','budgets','owed','expenses','forecast','setup'];
 const view=()=>{const v=location.hash.slice(1);return VIEWS.includes(v)?v:'overview'};
 const charts={};
 function render(){
@@ -422,7 +434,7 @@ function render(){
   $('#hero').hidden=!!off||v!=='overview';
   $$('.view').forEach(s=>s.hidden=gate?s.id!=='v-'+gate:off||s.id!=='v-'+v);
   if(off)return;
-  ({overview:rOverview,payday:rPay,transactions:rTx,accounts:rAcc,budgets:rBud,owed:rOwed,forecast:rFc,setup:rSet})[v]();
+  ({overview:rOverview,payday:rPay,transactions:rTx,accounts:rAcc,budgets:rBud,owed:rOwed,expenses:rExp,forecast:rFc,setup:rSet})[v]();
 }
 
 function emptyState(msg,btn){return`<div class="empty"><p>${msg}</p>${btn||''}</div>`}
@@ -447,6 +459,7 @@ function rOverview(){
   const pc=planCalc();
   el.innerHTML=`<div class="grid">
   ${pc?`<div class="card"><h3>${pc.left>=0?money(pc.left,0)+' left to spend until payday':money(-pc.left,0)+' short before payday'}</h3><p class="mute" style="margin:0 0 10px">After your planned payments${pc.save?' and saving':''}. Payday is ${pc.nextLabel}${pc.days>0?`, ${pc.days} day${pc.days>1?'s':''} away`:''}.</p>${pc.left>0&&pc.days>0?`<p style="margin:0">About <b>${money(pc.left/pc.days,0)} a day</b>.</p>`:''}<div class="row-b"><a class="btn" href="#payday">Payday plan</a></div></div>`:''}
+  ${D.xToClaim+D.xWaiting>0.005?`<div class="card"><h3>${money(D.xToClaim+D.xWaiting)} of work expenses due back</h3>${D.xToClaim>0.005?`<div class="row"><span>Still to claim</span><b class="num bad">${money(D.xToClaim)}</b></div>`:''}${D.xWaiting>0.005?`<div class="row"><span>Claimed, waiting to be paid</span><b class="num">${money(D.xWaiting)}</b></div>`:''}<div class="row-b"><a class="btn" href="#expenses">Expenses</a></div></div>`:''}
   <div class="card"><h3>${bl.length?`${ok} of ${bl.length} budget${bl.length>1?'s':''} on track`:'Budgets'}</h3>${bl.length?bl.map(x=>bHtml(x)).join(''):emptyState('Set a monthly or weekly limit for things like shopping.','<button data-act="add-bud">Add a budget</button>')}${bl.length?'<div class="row-b"><a class="btn" href="#budgets">All budgets</a></div>':''}</div>
   <div class="card"><h3>${money(st.sp,0)} spent in ${mLong(cm)}</h3>${cl.length?cl.map(([c,v])=>`<div class="cb"><span><i class="dot" style="background:${catCol(c)}"></i>${esc(c||'Uncategorised')}</span><div class="bar"><i style="width:${v/cmax*100}%;background:${catCol(c)}"></i></div><span class="num">${money(v,0)}</span></div>`).join(''):'<p class="mute">No spending yet this month.</p>'}
     <p class="mute sm">Only your share counts — money paid for other people and moves between your own accounts are left out.</p></div>
@@ -465,7 +478,7 @@ function renderHero(){
   const td=today(),cm=td.slice(0,7),pe=addD(cm+'-01',-1),ch=nw-nwAt(pe);
   $('#nwnote').textContent=!D.A.length?'Add an account to get started.':Math.abs(ch)<1?`About the same as at the end of ${mLong(pe.slice(0,7))}.`:`${ch>0?'Up':'Down'} ${money(Math.abs(ch),0)} since the end of ${mLong(pe.slice(0,7))}.`;
   const st=mStats(cm);
-  $('#figs').innerHTML=[['Current accounts',tc],['Savings & ISAs',ts],...(crd.length?[['Owed on credit cards',-tcc]]:[]),['Spent in '+mLong(cm),st.sp],['Owed to you',D.owedTotal],...(D.oweTotal>0.005?[['You owe people',D.oweTotal]]:[])].map(([l,v])=>`<div><b>${money(v,0)}</b><span>${esc(l)}</span></div>`).join('');
+  $('#figs').innerHTML=[['Current accounts',tc],['Savings & ISAs',ts],...(crd.length?[['Owed on credit cards',-tcc]]:[]),['Spent in '+mLong(cm),st.sp],['Owed to you',D.owedTotal],...(D.oweTotal>0.005?[['You owe people',D.oweTotal]]:[]),...(D.xToClaim+D.xWaiting>0.005?[['Work expenses due',D.xToClaim+D.xWaiting]]:[])].map(([l,v])=>`<div><b>${money(v,0)}</b><span>${esc(l)}</span></div>`).join('');
   let first=cm;for(const a of D.A)if(a.openDate&&a.openDate.slice(0,7)<first)first=a.openDate.slice(0,7);if(D.T.length&&D.T[D.T.length-1].date.slice(0,7)<first)first=D.T[D.T.length-1].date.slice(0,7);
   let k=addM(cm,-12);if(k<first)k=first;const labels=[],v=[];
   for(;k<cm;k=addM(k,1)){labels.push('End of '+mLabel(k));v.push(nwAt(monthEnd(k)))}
@@ -598,6 +611,8 @@ function rTx(){
 function txRow(t){
   const a=S.accounts[t.acc],sh=shareSum(t),tags=[];
   if(t.kind==='transfer')tags.push(isCard(a)&&t.amt>0&&!t.to?'<span class="tag">Card payment received</span>':`<span class="tag">${t.amt<0?'To':'From'} ${esc(S.accounts[t.to]?.name||'another of my accounts')}</span>`);
+  if(t.work&&t.amt<0)tags.push(`<span class="tag owe">${money(t.work.a)} work expense</span>`);
+  if(t.kind==='expenses')tags.push('<span class="tag ok">Work expenses paid back</span>');
   if(t.kind==='payback')tags.push(`<span class="tag owe">Paying back ${esc(S.people[t.person]?.name||'someone')}</span>`);
   if(t.kind==='iou')tags.push(`<span class="tag owe">You owe ${esc(S.people[t.person]?.name||'someone')}${t.s?' · paid':''}</span>`);
   if(t.kind==='repay')tags.push(`<span class="tag ok">Paid back by ${esc(S.people[t.person]?.name||'someone')}</span>`);
@@ -667,13 +682,38 @@ function openLink(tid,j){const t=S.txns[tid];const s=t&&t.shares&&t.shares[j];if
         const before=JSON.stringify(r.links||[]),after=JSON.stringify(ls);if(before!==after){const n={...r,links:ls};if(!ls.length)delete n.links;ch.push(n)}}
       if(tot>s.a+0.005){toast(`That's more than their ${money(s.a)} share`,1);return}
       closeModal();await many('txns',ch)}})}
+let xSel=new Set();
+function rExp(){const el=$('#v-expenses');
+  const todo=D.X.filter(x=>x.st==='todo').reverse(),wait=D.X.filter(x=>x.st==='claimed'),done=D.X.filter(x=>x.st==='paid'||x.st==='marked').reverse();
+  xSel=new Set([...xSel].filter(id=>todo.some(x=>x.t.id===id)));
+  const ty=taxYear(),paidTY=sum(D.XR.filter(r=>r.date>=ty).map(expInOf));
+  const row=(x,sel)=>`<div class="row sm">${sel?`<label class="chk" style="min-height:0"><input type="checkbox" data-xsel="${x.t.id}"${xSel.has(x.t.id)?' checked':''} aria-label="Select ${esc(x.t.desc)}"></label>`:''}<span style="flex:1"><button class="lnk" data-act="edit-txn" data-id="${x.t.id}">${esc(x.t.desc)}</button> <span class="mute">${dLabel(x.t.date)} ${x.t.date.slice(0,4)} · ${esc(S.accounts[x.t.acc]?.name||'')}</span>${x.paid>0.005&&x.st!=='paid'?`<br><span class="tag ok">${money(x.paid)} paid · ${money(x.left)} left</span>`:''}${x.st==='paid'?`<br><span class="mute">${x.from.map(f=>f.r?`${money(f.v)} from ${esc(f.r.desc)} on ${dLabel(f.r.date)}`:`${money(f.v)} matched automatically`).join(' · ')}</span>`:x.st==='marked'?'<br><span class="mute">Marked as paid back</span>':''}</span><b class="num">${money(x.a)}</b></div>`;
+  const groups={};for(const x of wait)(groups[x.t.work.cd||'']||=[]).push(x);
+  el.innerHTML=`<div class="vh"><h2>Work expenses</h2><button data-act="xpay">+ Payment from work</button><p>Tick “Work expense” on any payment you'll claim back — only the rest counts as your spending. Mark them as claimed when you submit a claim. When work pays you, mark that payment as “Work expenses paid back” — it's spotted automatically when the description says “expenses”.</p></div>
+  <div class="mile num" style="border:0;margin:0 0 20px;padding:0"><div><b class="${D.xToClaim>0.005?'bad':''}">${money(D.xToClaim)}</b><span>Still to claim</span></div><div><b>${money(D.xWaiting)}</b><span>Claimed, waiting to be paid</span></div><div><b class="pos">${money(paidTY)}</b><span>Paid back this tax year</span></div>${D.xExtra>0.005?`<div><b>${money(D.xExtra)}</b><span>Paid back but not matched to an expense</span></div>`:''}</div>
+  ${D.X.length?`<div class="grid">
+   <div class="card"><h3>To claim</h3>${todo.length?`<div class="row sm"><label class="chk" style="min-height:0"><input type="checkbox" data-xall${todo.every(x=>xSel.has(x.t.id))?' checked':''}> Select all</label><span class="mute">${xSel.size?`${xSel.size} selected · ${money(sum(todo.filter(x=>xSel.has(x.t.id)).map(x=>x.left)))}`:''}</span></div>`+todo.map(x=>row(x,1)).join('')+`<div class="row-b"><button class="pri" data-act="x-claim"${xSel.size?'':' disabled'}>Mark selected as claimed</button></div>`:'<p class="mute">Nothing waiting to be claimed.</p>'}</div>
+   <div class="card"><h3>Claimed, waiting to be paid</h3>${Object.entries(groups).sort((a,b)=>b[0].localeCompare(a[0])).map(([cd,l])=>`<div class="bt" style="margin-top:10px"><b>${cd?'Claimed '+dLabel(cd)+' '+cd.slice(0,4):'Claimed'}</b><span class="num">${money(sum(l.map(x=>x.left)))} due</span></div>${l.map(x=>row(x)).join('')}<div class="row-b" style="margin-top:6px"><button data-act="x-unclaim" data-cd="${esc(cd)}">Undo claim</button><button data-act="x-paid" data-cd="${esc(cd)}">Mark paid</button></div>`).join('')||'<p class="mute">No claims waiting.</p>'}</div>
+   <div class="card"><h3>Payments from work</h3>${D.XR.slice().reverse().slice(0,12).map(r=>`<div class="row sm"><span><button class="lnk" data-act="edit-txn" data-id="${r.id}">${esc(r.desc)}</button> <span class="mute">${dLabel(r.date)} ${r.date.slice(0,4)}</span><br><button class="lnk sm" data-act="x-link" data-id="${r.id}">What did it cover?</button>${(r.wlinks||[]).length?` <span class="mute">${r.wlinks.length} expense${r.wlinks.length>1?'s':''} linked</span>`:''}</span><b class="num pos">${money(expInOf(r))}</b></div>`).join('')||'<p class="mute">None yet. They\'re matched to claimed expenses, oldest claim first, unless you link them.</p>'}</div>
+   <div class="card"><h3>Paid back</h3>${done.slice(0,15).map(x=>row(x)).join('')||'<p class="mute">Nothing paid back yet.</p>'}</div>
+  </div>`:emptyState('No work expenses yet. Open a payment you made for work and tick “Work expense — I\'ll claim it back”.','<a class="btn" href="#transactions">Go to transactions</a>')}`}
+function openXLink(rid){const r=S.txns[rid];if(!r)return;const amt=expInOf(r);const linked=new Set((r.wlinks||[]).map(l=>l.t));
+  const list=D.X.filter(x=>linked.has(x.t.id)||(x.st!=='paid'&&x.st!=='marked')).slice().reverse();
+  modal('What did it cover?',`<form class="f" id="m-f"><p><b>${esc(r.desc)}</b> on ${dLabel(r.date)} paid back <b>${money(amt)}</b> of expenses. Tick the expenses it was for. Anything left over goes to your oldest claims.</p>
+   ${list.map(x=>`<label class="chk"><input type="checkbox" value="${x.t.id}"${linked.has(x.t.id)?' checked':''}> <span>${esc(x.t.desc)} <span class="mute">${dLabel(x.t.date)} · ${money(x.a)}${x.st==='claimed'?' · claimed':x.st==='todo'?' · not claimed':''}</span></span></label>`).join('')||'<p class="mute">No expenses waiting.</p>'}
+   <p class="sm" id="m-tot"></p><div class="acts"><button type="button" data-act="close">Cancel</button><button class="pri">Save</button></div></form>`,()=>{
+    const tot=()=>{const s=sum($$('#m-f input:checked').map(i=>D.X.find(x=>x.t.id===i.value)?.a||0));$('#m-tot').textContent=`Ticked: ${money(s)} of ${money(amt)}`;$('#m-tot').className='sm'+(s>amt+0.005?' bad':'')};
+    $('#m-f').onchange=tot;tot();
+    $('#m-f').onsubmit=e=>{e.preventDefault();const ids=$$('#m-f input:checked').map(i=>i.value);const n={...r,wlinks:ids.map(id=>({t:id}))};if(!ids.length)delete n.wlinks;
+      const ch=[n];for(const id of ids){const t=S.txns[id];if(t&&t.work&&t.work.st==='todo')ch.push({...t,work:{...t.work,st:'claimed',cd:r.date}})}
+      closeModal();many('txns',ch)}})}
 function rOwed(){
   const el=$('#v-owed');
   const ST={paid:'<span class="tag ok">Paid back</span>',marked:'<span class="tag ok">Marked as paid</span>'};
   el.innerHTML=`<div class="vh"><h2>${D.owedTotal>0.005?money(D.owedTotal)+' owed to you':D.oweTotal>0.005?'Owed':'Owed to you'}${D.oweTotal>0.005?`<span class="bad" style="display:block;font-size:.6em;margin-top:6px">You owe ${money(D.oweTotal)}</span>`:''}</h2><button data-act="add-person">+ Add person</button><button class="pri" data-act="add-iou">+ I owe someone</button><p><b>Owed to you:</b> open a payment and use “Paid for someone else?”. Money they send you is matched when their name is in the description, and goes towards their oldest items unless you link it to a specific one. <b>Money you owe:</b> use “I owe someone”, then “Pay back” — or a payment with their name in the description is matched automatically.</p></div>
   ${D.P.length?`<div class="grid">${D.P.map(p=>{const o=D.owed[p.id];return`<div class="card"><div class="vh" style="margin-bottom:8px"><h3 style="margin:0 auto 0 0">${esc(p.name)}</h3><button class="lnk sm" data-act="edit-person" data-id="${p.id}">Edit</button></div>
     ${o.items.length||o.repays.length?`<p class="mute sm" style="margin:0">Owes you</p><div class="big num ${o.out>0.005?'':'mute'}" style="font-size:36px;margin-bottom:8px">${o.out<-0.005?money(-o.out)+' in credit':money(Math.max(0,o.out))}</div>`:''}
-    ${o.items.slice().reverse().map(it=>`<div class="row sm"><span><button class="lnk" data-act="edit-txn" data-id="${it.t.id}">${esc(it.t.desc)}</button> <span class="mute">${dLabel(it.t.date)} ${it.t.date.slice(0,4)}</span><br>${ST[it.st]||`<span class="tag owe">${it.st==='part'?money(it.left)+' still owed':'Owed'}</span>`}${it.st!=='paid'?`<button class="lnk sm" style="margin-left:8px" data-act="settle" data-id="${it.t.id}" data-i="${it.j}">${it.s.s?'Undo':'Mark paid'}</button>`:''}${o.repays.length&&!it.s.s?`<button class="lnk sm" style="margin-left:10px" data-act="link-pay" data-id="${it.t.id}" data-i="${it.j}">Link a payment</button>`:''}${it.from.length&&!it.s.s?`<span class="mute" style="display:block;margin-top:3px">${it.from.map(f=>f.r?`${money(f.x)} from ${esc(f.r.desc)} on ${dLabel(f.r.date)}`:`${money(f.x)} from unlinked payments`).join(' · ')}</span>`:''}</span><b class="num">${money(it.a)}</b></div>`).join('')||(o.ious.length||o.repays.length?'':'<p class="mute">Nothing recorded.</p>')}
+    ${o.items.slice().reverse().map(it=>`<div class="row sm"><span><button class="lnk" data-act="edit-txn" data-id="${it.t.id}">${esc(it.t.desc)}</button> <span class="mute">${dLabel(it.t.date)} ${it.t.date.slice(0,4)}</span><br>${ST[it.st]||`<span class="tag owe">${it.st==='part'?money(it.left)+' still owed':'Owed'}</span>`}${it.st!=='paid'?`<button class="lnk sm" style="margin-left:8px" data-act="settle" data-id="${it.t.id}" data-i="${it.j}">${it.s.s?'Undo':'Mark paid'}</button>`:''}${o.repays.length&&!it.s.s?`<button class="lnk sm" style="margin-left:10px" data-act="link-pay" data-id="${it.t.id}" data-i="${it.j}">Link a payment</button>`:''}${it.from.length&&!it.s.s?`<span class="mute" style="display:block;margin-top:3px">${it.from.map(f=>f.r?`${money(f.x)} from ${esc(f.r.desc)} on ${dLabel(f.r.date)}`:`${money(f.x)} matched automatically`).join(' · ')}</span>`:''}</span><b class="num">${money(it.a)}</b></div>`).join('')||(o.ious.length||o.repays.length?'':'<p class="mute">Nothing recorded.</p>')}
     ${o.repays.length?`<p class="mute sm">Paid you back ${money(o.repaid)} over ${o.repays.length} payment${o.repays.length>1?'s':''}.</p>`:''}
     ${o.out>0.005?`<div class="row-b"><button data-act="settle-all" data-id="${p.id}">Mark everything paid</button></div>`:''}
     ${o.ious.length?`<h3 style="margin:20px 0 4px">You owe ${esc(p.name)} <span class="${o.mine>0.005?'bad':'mute'}">${o.mine<-0.005?money(-o.mine)+' overpaid':money(Math.max(0,o.mine))}</span></h3>`+o.ious.slice().reverse().map(it=>`<div class="row sm"><span><button class="lnk" data-act="edit-txn" data-id="${it.t.id}">${esc(it.t.desc)}</button> <span class="mute">${dLabel(it.t.date)} ${it.t.date.slice(0,4)}</span><br>${it.st==='paid'?'<span class="tag ok">Paid back</span>':it.st==='marked'?'<span class="tag ok">Marked as paid</span>':`<span class="tag owe">${it.st==='part'?money(it.left)+' still to pay':'To pay back'}</span>`}${it.st!=='paid'?`<button class="lnk sm" style="margin-left:8px" data-act="iou-settle" data-id="${it.t.id}">${it.t.s?'Undo':'Mark paid'}</button>`:''}</span><b class="num">${money(it.a)}</b></div>`).join('')+(o.paybacks.length?`<p class="mute sm">You've paid back ${money(o.paid)} over ${o.paybacks.length} payment${o.paybacks.length>1?'s':''}.</p>`:''):''}
@@ -755,7 +795,7 @@ async function addRule(kw,cat){kw=String(kw).trim().toUpperCase();if(!kw||!cat)r
   const ch=Object.values(S.txns).filter(t=>t.kind==='normal'&&!t.man&&t.cat!==cat&&hit(U(t.desc),kw)).map(t=>({...t,cat}));await many('txns',ch);
   toast(`Rule saved${ch.length?` — ${ch.length} other transaction${ch.length>1?'s':''} updated`:''}`)}
 
-const KINDS={card:[['normal','Spending or refund'],['transfer','Payment to this card from my account'],['adjust','Balance correction']],cur:[['normal','Spending or income'],['transfer','Move between my own accounts'],['repay','Someone paying me back'],['payback','Me paying someone back'],['adjust','Balance correction']],sav:[['interest','Interest'],['bonus','Government bonus (Lifetime ISA)'],['transfer','Payment to my credit card'],['repay','Someone paying me back'],['adjust','Balance correction']]};
+const KINDS={card:[['normal','Spending or refund'],['transfer','Payment to this card from my account'],['expenses','Work expenses paid back'],['adjust','Balance correction']],cur:[['normal','Spending or income'],['transfer','Move between my own accounts'],['repay','Someone paying me back'],['payback','Me paying someone back'],['expenses','Work expenses paid back'],['adjust','Balance correction']],sav:[['interest','Interest'],['bonus','Government bonus (Lifetime ISA)'],['transfer','Payment to my credit card'],['repay','Someone paying me back'],['adjust','Balance correction']]};
 function openTxn(id,pre={}){
   const first=D.A.find(a=>a.type==='current')||D.A[0];if(!first){openAccount();return}
   const o=id?S.txns[id]:null;if(id&&!o)return;if(o&&o.kind==='iou'){openIou(id);return}
@@ -770,6 +810,8 @@ function openTxn(id,pre={}){
    <label id="w-per"><span id="m-perl">Who paid you back?</span><input id="m-per" list="m-pl" value="${esc(S.people[t.person]?.name||'')}" placeholder="Name"></label><div id="w-for"></div>
    <div id="w-cat" class="f"><label>Category<select id="m-cat">${catOpts(t.cat)}</select></label>
     <label class="chk"><input type="checkbox" id="m-rule"> Always use this category when the description contains:</label><input id="m-kw" aria-label="Rule words" value="${esc(mKey(t.desc))}"></div>
+   <div id="w-wk" class="f"><label class="chk"><input type="checkbox" id="m-wk"${t.work?' checked':''}> Work expense — I'll claim it back</label>
+    <div class="f2" id="w-wk2"><label>Amount to claim (£)<input id="m-wka" type="number" min="0" step="0.01" inputmode="decimal" value="${t.work?t.work.a:''}" placeholder="All of it"></label><label>Claim status<select id="m-wks"><option value="todo">Not claimed yet</option><option value="claimed"${t.work?.st==='claimed'?' selected':''}>Claimed</option><option value="paid"${t.work?.st==='paid'?' selected':''}>Paid back (outside these accounts)</option></select></label></div></div>
    <div id="w-sh"><h3 style="margin:6px 0 4px">Paid for someone else?</h3><p class="mute sm" style="margin:0 0 8px">Add who it was for and how much. Only your share counts as spending; theirs shows in Owed to you.</p><div id="m-sh"></div><div class="row-b" style="margin-top:0"><button type="button" id="m-add-sh">+ Add person</button><button type="button" id="m-half">Split half</button><button type="button" id="m-all">All of it</button></div></div>
    <label>Note<input id="m-note" value="${esc(t.note||'')}"></label>
    <datalist id="m-pl">${D.P.map(p=>`<option value="${esc(p.name)}">`).join('')}</datalist>
@@ -780,7 +822,8 @@ function openTxn(id,pre={}){
       const its=ks.value==='repay'&&p?D.owed[p.id].items.filter(i=>!i.s.s&&(i.st!=='paid'||links.some(l=>l.t===i.t.id&&l.i===i.j))):[];
       el.innerHTML=its.length?`<h3 style="margin:8px 0 2px">What was it for?</h3><p class="mute sm" style="margin:0 0 6px">Put amounts against what this payment covered. Anything left over goes towards ${esc(p.name)}'s oldest items.</p>`+its.slice().reverse().map(i=>{const l=links.find(x=>x.t===i.t.id&&x.i===i.j);return`<div class="shr" style="grid-template-columns:minmax(0,1fr) 7em"><span class="sm">${esc(i.t.desc)} <span class="mute">${dLabel(i.t.date)} · ${money(i.a)}${i.st==='part'?', '+money(i.left)+' left':''}</span></span><input type="number" min="0" step="0.01" inputmode="decimal" placeholder="£" aria-label="Amount for ${esc(i.t.desc)}" data-lt="${i.t.id}" data-li="${i.j}" value="${l?l.a:''}"></div>`}).join(''):''};
     $('#m-f').addEventListener('input',e=>{const x=e.target;if(x.id==='m-per')drawFor();if(x.dataset.lt!=null){links=links.filter(l=>!(l.t===x.dataset.lt&&l.i===+x.dataset.li));if(+x.value>0)links.push({t:x.dataset.lt,i:+x.dataset.li,a:r2(x.value)})}});
-    const upd=()=>{const k=ks.value;const sa=S.accounts[$('#m-acc').value];if(isSav(sa)&&!o)$('#m-dir').value=k==='transfer'?'out':k==='adjust'?$('#m-dir').value:'in';$('#w-to').hidden=k!=='transfer';$('#w-per').hidden=k!=='repay'&&k!=='payback';drawFor();$('#m-perl').textContent=k==='payback'?'Who are you paying back?':'Who paid you back?';if(k==='payback')$('#m-dir').value='out';$('#w-cat').hidden=k!=='normal';if(k==='repay')$('#m-dir').value='in';$('#w-sh').hidden=!(k==='normal'&&$('#m-dir').value==='out')};
+    const upd=()=>{const k=ks.value;const sa=S.accounts[$('#m-acc').value];if(isSav(sa)&&!o)$('#m-dir').value=k==='transfer'?'out':k==='adjust'?$('#m-dir').value:'in';$('#w-to').hidden=k!=='transfer';$('#w-per').hidden=k!=='repay'&&k!=='payback';drawFor();$('#m-perl').textContent=k==='payback'?'Who are you paying back?':'Who paid you back?';if(k==='payback')$('#m-dir').value='out';$('#w-cat').hidden=k!=='normal';if(k==='repay')$('#m-dir').value='in';$('#w-sh').hidden=!(k==='normal'&&$('#m-dir').value==='out');$('#w-wk').hidden=!(k==='normal'&&$('#m-dir').value==='out');$('#w-wk2').hidden=!$('#m-wk').checked;if(k==='expenses')$('#m-dir').value='in'};
+    $('#m-wk').onchange=()=>upd();
     const setK=()=>{const a=S.accounts[$('#m-acc').value];const L=isSav(a)?KINDS.sav.filter(k=>k[0]!=='bonus'||a.type==='lisa'):isCard(a)?KINDS.card:KINDS.cur;const c=ks.value||kk;
       ks.innerHTML=L.map(([v,l])=>`<option value="${v}">${l}</option>`).join('');ks.value=L.some(k=>k[0]===c)?c:L[0][0];
       $('#m-to').innerHTML=D.A.filter(x=>x.id!==a?.id&&(!isSav(a)||isCard(x))).map(x=>`<option value="${x.id}"${x.id===t.to?' selected':''}>${esc(x.name)}</option>`).join('')+(isSav(a)?'':`<option value=""${o&&o.kind==='transfer'&&!o.to?' selected':''}>An account not in this app</option>`);
@@ -800,10 +843,14 @@ function openTxn(id,pre={}){
       const v=r2($('#m-amt').value);if(!(v>0)){toast('Enter an amount above zero',1);$('#m-amt').focus();return}
       const k=ks.value,dir=k==='repay'?'in':$('#m-dir').value;
       const n={...(o||{}),id:o?.id||nid(),acc:$('#m-acc').value,date:$('#m-date').value||today(),desc:$('#m-desc').value.trim(),amt:dir==='out'?-v:v,kind:k,note:$('#m-note').value.trim(),src:o?.src||'manual',ts:o?.ts||Date.now(),man:true,cat:''};
-      delete n.to;delete n.person;delete n.shares;if(k!=='repay')delete n.links;
+      delete n.to;delete n.person;delete n.shares;delete n.work;delete n.expIn;if(k!=='expenses')delete n.wlinks;if(k!=='repay')delete n.links;
       if(k==='transfer')n.to=$('#m-to').value;
+      if(k==='expenses')n.amt=v;
       if(k==='repay'||k==='payback'){const nm=$('#m-per').value.trim();if(!nm){toast(k==='repay'?'Add who paid you back':'Add who you\'re paying back',1);return}if(k==='repay'&&links.length){if(sum(links.map(l=>l.a))>v+0.005){toast('The linked amounts add up to more than the payment',1);return}n.links=links}else delete n.links;n.person=await personId(nm);if(k==='payback')n.amt=-v}
       if(k==='normal'){n.cat=$('#m-cat').value;
+        if(dir==='out'&&$('#m-wk').checked){const wa=$('#m-wka').value===''?v:r2($('#m-wka').value);if(wa>v+0.005){toast('The work part is more than the payment',1);return}
+          const st=$('#m-wks').value;n.work={a:wa,st,...(st==='claimed'?{cd:o?.work?.cd||today()}:{})}}
+        if(dir==='out'&&n.work&&sum(sh.filter(s=>+s.a>0).map(s=>s.a))+n.work.a>v+0.005){toast('Work part and shares add up to more than the payment',1);return}
         if(dir==='out'){const list=sh.filter(s=>String(s.name).trim()&&+s.a>0);if(sum(list.map(s=>s.a))>v+0.005){toast('The shares add up to more than the payment',1);return}
           if(sh.some(s=>+s.a>0&&!String(s.name).trim())){toast('Add a name for each share',1);return}
           if(list.length){n.shares=[];for(const s of list)n.shares.push({p:await personId(String(s.name).trim()),a:r2(s.a),s:!!s.s})}}}
@@ -996,6 +1043,10 @@ document.addEventListener('click',async e=>{
     case'bm':bm=addM(bm,+b.dataset.d);soon();break;case'bw':bw=addD(bw,7*b.dataset.d);soon();break;
     case'add-person':openPerson();break;case'edit-person':openPerson(id);break;
     case'add-iou':openIou(null,{name:b.dataset.n||''});break;
+    case'xpay':{const a=D.A.find(x=>x.type==='current')||D.A[0];if(!a){openAccount();break}openTxn(null,{acc:a.id,kind:'expenses',desc:'Expenses from work'});break}
+    case'x-claim':{const td=today();many('txns',[...xSel].map(id=>S.txns[id]).filter(Boolean).map(t=>({...t,work:{...t.work,st:'claimed',cd:td}})));xSel.clear();break}
+    case'x-unclaim':case'x-paid':{const cd=b.dataset.cd,st=b.dataset.act==='x-paid'?'paid':'todo';many('txns',D.X.filter(x=>x.st==='claimed'&&(x.t.work.cd||'')===cd).map(x=>{const w={...x.t.work,st};if(st==='todo')delete w.cd;return{...x.t,work:w}}));break}
+    case'x-link':openXLink(id);break;
     case'link-pay':openLink(id,+b.dataset.i);break;
     case'iou-settle':{const t=S.txns[id];if(t)put('txns',{...t,s:!t.s});break}
     case'pay-back':{const a=D.A.find(x=>x.type==='current')||D.A[0];const p=S.people[id];openTxn(null,{acc:a.id,kind:'payback',person:id,desc:'Paid back '+(p?.name||''),amt:-D.owed[id].mine});break}
@@ -1027,7 +1078,8 @@ document.addEventListener('click',async e=>{
     case'wipe':if(await ask('Delete every account, transaction, budget and person? This can\'t be undone — download a backup first if you might want it.','Delete everything',1)){if(demo){demo=false;S=R}await wipe();toast('All data deleted')}break;
   }
 });
-document.addEventListener('change',e=>{const c=e.target.dataset?.cat;if(c){const t=S.txns[c];if(!t)return;const cat=e.target.value;put('txns',{...t,cat,man:true});const kw=mKey(t.desc);
+document.addEventListener('change',e=>{const ds=e.target.dataset||{};if(ds.xsel!=null){e.target.checked?xSel.add(ds.xsel):xSel.delete(ds.xsel);soon();return}if(ds.xall!=null){const ids=D.X.filter(x=>x.st==='todo').map(x=>x.t.id);if(e.target.checked)ids.forEach(i=>xSel.add(i));else xSel.clear();soon();return}
+  const c=e.target.dataset?.cat;if(c){const t=S.txns[c];if(!t)return;const cat=e.target.value;put('txns',{...t,cat,man:true});const kw=mKey(t.desc);
   if(cat&&kw)toast(`Moved to ${cat}`,0,{label:`Always for ${kw}`,fn:()=>addRule(kw,cat)})}});
 document.addEventListener('input',e=>{const id=e.target.id;
   if(['fq','facc','fmon','fcat','fkind'].includes(id)){F[{fq:'q',facc:'acc',fmon:'mon',fcat:'cat',fkind:'kind'}[id]]=e.target.value;txShow=150;soon()}
