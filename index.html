@@ -384,8 +384,14 @@ function derive(){
     if(t.kind==='iou'&&owed[t.person])owed[t.person].ious.push({t,a:-t.amt});
     if(t.kind==='payback'&&owed[t.person]){owed[t.person].paid+=-t.amt;owed[t.person].paybacks.push(t)}}
   let owedTotal=0,oweTotal=0;
-  for(const o of Object.values(owed)){let rem=o.repaid;
-    for(const it of o.items){if(it.s.s){it.st='marked';continue}if(rem>=it.a-0.005){it.st='paid';rem-=it.a}else if(rem>0.005){it.st='part';it.left=it.a-rem;rem=0}else{it.st='owed';it.left=it.a}}
+  for(const o of Object.values(owed)){
+    for(const it of o.items){it.paid=0;it.from=[]}
+    let rem=0;
+    for(const r of o.repays){let left=r.amt;
+      for(const l of r.links||[]){const it=o.items.find(i=>i.t.id===l.t&&i.j===l.i);if(!it||it.s.s)continue;const x=Math.min(+l.a||0,it.a-it.paid,left);if(x>0.004){it.paid+=x;left-=x;it.from.push({r,x})}}
+      rem+=left}
+    for(const it of o.items){if(it.s.s)continue;const x=Math.min(rem,it.a-it.paid);if(x>0.004){it.paid+=x;rem-=x;it.from.push({r:null,x})}}
+    for(const it of o.items){if(it.s.s){it.st='marked';continue}it.left=r2(it.a-it.paid);it.st=it.left<=0.005?'paid':it.paid>0.005?'part':'owed'}
     o.out=r2(sum(o.items.filter(i=>!i.s.s).map(i=>i.a))-o.repaid);if(o.out>0)owedTotal+=o.out;
     let pr=o.paid;for(const it of o.ious){if(it.t.s){it.st='marked';continue}if(pr>=it.a-0.005){it.st='paid';pr-=it.a}else if(pr>0.005){it.st='part';it.left=it.a-pr;pr=0}else{it.st='owed';it.left=it.a}}
     o.mine=r2(sum(o.ious.filter(i=>!i.t.s).map(i=>i.a))-o.paid);if(o.mine>0)oweTotal+=o.mine}
@@ -649,13 +655,25 @@ function openIou(id,pre={}){const o=id?S.txns[id]:null;
     $('#m-f').onsubmit=async e=>{e.preventDefault();const nm=$('#m-per').value.trim(),v=r2($('#m-amt').value);if(!nm||!(v>0)){toast('Add who and how much',1);return}
       const n={...(o||{}),id:o?.id||nid(),acc:'',kind:'iou',date:$('#m-date').value||today(),desc:$('#m-desc').value.trim()||'Owed',amt:-v,cat:$('#m-cat').value,s:$('#m-s').checked,src:'manual',man:true,ts:o?.ts||Date.now()};
       n.person=await personId(nm);closeModal();put('txns',n)}})}
+function openLink(tid,j){const t=S.txns[tid];const s=t&&t.shares&&t.shares[j];if(!s)return;const o=D.owed[s.p];const it=o.items.find(i=>i.t.id===tid&&i.j===j);
+  const pays=o.repays.slice().reverse();const val={};
+  modal('Link a payment',`<form class="f" id="m-f"><p><b>${esc(t.desc)}</b> on ${dLabel(t.date)} — ${esc(S.people[s.p]?.name||'')}'s share is ${money(s.a)}${it&&it.st!=='paid'?`, ${money(it.left)} still owed`:''}.</p>
+   <p class="mute sm">How much of each payment they sent you was for this? Anything not linked goes towards their oldest items.</p>
+   ${pays.map(r=>{const l=(r.links||[]).find(x=>x.t===tid&&x.i===j);const other=sum((r.links||[]).filter(x=>!(x.t===tid&&x.i===j)).map(x=>x.a));return`<div class="shr" style="grid-template-columns:minmax(0,1fr) 7em"><span class="sm">${esc(r.desc)} <span class="mute">${dLabel(r.date)} · ${money(r.amt)}${other?`, ${money(other)} linked elsewhere`:''}</span></span><input type="number" min="0" step="0.01" inputmode="decimal" placeholder="£" data-r="${r.id}" data-max="${r2(r.amt-other)}" value="${l?l.a:''}" aria-label="Amount from ${esc(r.desc)}"></div>`}).join('')}
+   <div class="acts"><button type="button" data-act="close">Cancel</button><button class="pri">Save</button></div></form>`,()=>{
+    $('#m-f').onsubmit=async e=>{e.preventDefault();const ch=[];let tot=0;
+      for(const inp of $$('#m-f [data-r]')){const r=S.txns[inp.dataset.r];const v=r2(inp.value);if(v>+inp.dataset.max+0.005){toast(`${r.desc} only has ${money(+inp.dataset.max)} left to link`,1);return}tot+=v;
+        const ls=(r.links||[]).filter(x=>!(x.t===tid&&x.i===j));if(v>0)ls.push({t:tid,i:j,a:v});
+        const before=JSON.stringify(r.links||[]),after=JSON.stringify(ls);if(before!==after){const n={...r,links:ls};if(!ls.length)delete n.links;ch.push(n)}}
+      if(tot>s.a+0.005){toast(`That's more than their ${money(s.a)} share`,1);return}
+      closeModal();await many('txns',ch)}})}
 function rOwed(){
   const el=$('#v-owed');
   const ST={paid:'<span class="tag ok">Paid back</span>',marked:'<span class="tag ok">Marked as paid</span>'};
-  el.innerHTML=`<div class="vh"><h2>${D.owedTotal>0.005?money(D.owedTotal)+' owed to you':D.oweTotal>0.005?'Owed':'Owed to you'}${D.oweTotal>0.005?`<span class="bad" style="display:block;font-size:.6em;margin-top:6px">You owe ${money(D.oweTotal)}</span>`:''}</h2><button data-act="add-person">+ Add person</button><button class="pri" data-act="add-iou">+ I owe someone</button><p><b>Owed to you:</b> open a payment and use “Paid for someone else?”. Money they send you is matched when their name is in the description. <b>Money you owe:</b> use “I owe someone”, then “Pay back” — or a payment with their name in the description is matched automatically.</p></div>
+  el.innerHTML=`<div class="vh"><h2>${D.owedTotal>0.005?money(D.owedTotal)+' owed to you':D.oweTotal>0.005?'Owed':'Owed to you'}${D.oweTotal>0.005?`<span class="bad" style="display:block;font-size:.6em;margin-top:6px">You owe ${money(D.oweTotal)}</span>`:''}</h2><button data-act="add-person">+ Add person</button><button class="pri" data-act="add-iou">+ I owe someone</button><p><b>Owed to you:</b> open a payment and use “Paid for someone else?”. Money they send you is matched when their name is in the description, and goes towards their oldest items unless you link it to a specific one. <b>Money you owe:</b> use “I owe someone”, then “Pay back” — or a payment with their name in the description is matched automatically.</p></div>
   ${D.P.length?`<div class="grid">${D.P.map(p=>{const o=D.owed[p.id];return`<div class="card"><div class="vh" style="margin-bottom:8px"><h3 style="margin:0 auto 0 0">${esc(p.name)}</h3><button class="lnk sm" data-act="edit-person" data-id="${p.id}">Edit</button></div>
     ${o.items.length||o.repays.length?`<p class="mute sm" style="margin:0">Owes you</p><div class="big num ${o.out>0.005?'':'mute'}" style="font-size:36px;margin-bottom:8px">${o.out<-0.005?money(-o.out)+' in credit':money(Math.max(0,o.out))}</div>`:''}
-    ${o.items.slice().reverse().map(it=>`<div class="row sm"><span><button class="lnk" data-act="edit-txn" data-id="${it.t.id}">${esc(it.t.desc)}</button> <span class="mute">${dLabel(it.t.date)} ${it.t.date.slice(0,4)}</span><br>${ST[it.st]||`<span class="tag owe">${it.st==='part'?money(it.left)+' still owed':'Owed'}</span>`}${it.st!=='paid'?`<button class="lnk sm" style="margin-left:8px" data-act="settle" data-id="${it.t.id}" data-i="${it.j}">${it.s.s?'Undo':'Mark paid'}</button>`:''}</span><b class="num">${money(it.a)}</b></div>`).join('')||(o.ious.length||o.repays.length?'':'<p class="mute">Nothing recorded.</p>')}
+    ${o.items.slice().reverse().map(it=>`<div class="row sm"><span><button class="lnk" data-act="edit-txn" data-id="${it.t.id}">${esc(it.t.desc)}</button> <span class="mute">${dLabel(it.t.date)} ${it.t.date.slice(0,4)}</span><br>${ST[it.st]||`<span class="tag owe">${it.st==='part'?money(it.left)+' still owed':'Owed'}</span>`}${it.st!=='paid'?`<button class="lnk sm" style="margin-left:8px" data-act="settle" data-id="${it.t.id}" data-i="${it.j}">${it.s.s?'Undo':'Mark paid'}</button>`:''}${o.repays.length&&!it.s.s?`<button class="lnk sm" style="margin-left:10px" data-act="link-pay" data-id="${it.t.id}" data-i="${it.j}">Link a payment</button>`:''}${it.from.length&&!it.s.s?`<span class="mute" style="display:block;margin-top:3px">${it.from.map(f=>f.r?`${money(f.x)} from ${esc(f.r.desc)} on ${dLabel(f.r.date)}`:`${money(f.x)} from unlinked payments`).join(' · ')}</span>`:''}</span><b class="num">${money(it.a)}</b></div>`).join('')||(o.ious.length||o.repays.length?'':'<p class="mute">Nothing recorded.</p>')}
     ${o.repays.length?`<p class="mute sm">Paid you back ${money(o.repaid)} over ${o.repays.length} payment${o.repays.length>1?'s':''}.</p>`:''}
     ${o.out>0.005?`<div class="row-b"><button data-act="settle-all" data-id="${p.id}">Mark everything paid</button></div>`:''}
     ${o.ious.length?`<h3 style="margin:20px 0 4px">You owe ${esc(p.name)} <span class="${o.mine>0.005?'bad':'mute'}">${o.mine<-0.005?money(-o.mine)+' overpaid':money(Math.max(0,o.mine))}</span></h3>`+o.ious.slice().reverse().map(it=>`<div class="row sm"><span><button class="lnk" data-act="edit-txn" data-id="${it.t.id}">${esc(it.t.desc)}</button> <span class="mute">${dLabel(it.t.date)} ${it.t.date.slice(0,4)}</span><br>${it.st==='paid'?'<span class="tag ok">Paid back</span>':it.st==='marked'?'<span class="tag ok">Marked as paid</span>':`<span class="tag owe">${it.st==='part'?money(it.left)+' still to pay':'To pay back'}</span>`}${it.st!=='paid'?`<button class="lnk sm" style="margin-left:8px" data-act="iou-settle" data-id="${it.t.id}">${it.t.s?'Undo':'Mark paid'}</button>`:''}</span><b class="num">${money(it.a)}</b></div>`).join('')+(o.paybacks.length?`<p class="mute sm">You've paid back ${money(o.paid)} over ${o.paybacks.length} payment${o.paybacks.length>1?'s':''}.</p>`:''):''}
@@ -749,7 +767,7 @@ function openTxn(id,pre={}){
    <div class="f2"><label>Amount (£)<input id="m-amt" type="number" step="0.01" min="0" inputmode="decimal" value="${t.amt?Math.abs(t.amt):''}"></label><label>Direction<select id="m-dir"><option value="out">Money out</option><option value="in"${t.amt>0?' selected':''}>Money in</option></select></label></div>
    <label>What is it?<select id="m-kind"></select></label>
    <label id="w-to">The other account<select id="m-to"></select></label>
-   <label id="w-per"><span id="m-perl">Who paid you back?</span><input id="m-per" list="m-pl" value="${esc(S.people[t.person]?.name||'')}" placeholder="Name"></label>
+   <label id="w-per"><span id="m-perl">Who paid you back?</span><input id="m-per" list="m-pl" value="${esc(S.people[t.person]?.name||'')}" placeholder="Name"></label><div id="w-for"></div>
    <div id="w-cat" class="f"><label>Category<select id="m-cat">${catOpts(t.cat)}</select></label>
     <label class="chk"><input type="checkbox" id="m-rule"> Always use this category when the description contains:</label><input id="m-kw" aria-label="Rule words" value="${esc(mKey(t.desc))}"></div>
    <div id="w-sh"><h3 style="margin:6px 0 4px">Paid for someone else?</h3><p class="mute sm" style="margin:0 0 8px">Add who it was for and how much. Only your share counts as spending; theirs shows in Owed to you.</p><div id="m-sh"></div><div class="row-b" style="margin-top:0"><button type="button" id="m-add-sh">+ Add person</button><button type="button" id="m-half">Split half</button><button type="button" id="m-all">All of it</button></div></div>
@@ -757,7 +775,12 @@ function openTxn(id,pre={}){
    <datalist id="m-pl">${D.P.map(p=>`<option value="${esc(p.name)}">`).join('')}</datalist>
    <div class="acts">${o?'<button type="button" class="del" id="m-del">Delete</button>':''}<button type="button" data-act="close">Cancel</button><button class="pri">Save</button></div></form>`,()=>{
     const ks=$('#m-kind');let kk=t.kind;
-    const upd=()=>{const k=ks.value;const sa=S.accounts[$('#m-acc').value];if(isSav(sa)&&!o)$('#m-dir').value=k==='transfer'?'out':k==='adjust'?$('#m-dir').value:'in';$('#w-to').hidden=k!=='transfer';$('#w-per').hidden=k!=='repay'&&k!=='payback';$('#m-perl').textContent=k==='payback'?'Who are you paying back?':'Who paid you back?';if(k==='payback')$('#m-dir').value='out';$('#w-cat').hidden=k!=='normal';if(k==='repay')$('#m-dir').value='in';$('#w-sh').hidden=!(k==='normal'&&$('#m-dir').value==='out')};
+    let links=(t.links||[]).map(l=>({...l}));
+    const drawFor=()=>{const el=$('#w-for');if(!el)return;const p=Object.values(S.people).find(x=>String(x.name).toLowerCase()===$('#m-per').value.trim().toLowerCase());
+      const its=ks.value==='repay'&&p?D.owed[p.id].items.filter(i=>!i.s.s&&(i.st!=='paid'||links.some(l=>l.t===i.t.id&&l.i===i.j))):[];
+      el.innerHTML=its.length?`<h3 style="margin:8px 0 2px">What was it for?</h3><p class="mute sm" style="margin:0 0 6px">Put amounts against what this payment covered. Anything left over goes towards ${esc(p.name)}'s oldest items.</p>`+its.slice().reverse().map(i=>{const l=links.find(x=>x.t===i.t.id&&x.i===i.j);return`<div class="shr" style="grid-template-columns:minmax(0,1fr) 7em"><span class="sm">${esc(i.t.desc)} <span class="mute">${dLabel(i.t.date)} · ${money(i.a)}${i.st==='part'?', '+money(i.left)+' left':''}</span></span><input type="number" min="0" step="0.01" inputmode="decimal" placeholder="£" aria-label="Amount for ${esc(i.t.desc)}" data-lt="${i.t.id}" data-li="${i.j}" value="${l?l.a:''}"></div>`}).join(''):''};
+    $('#m-f').addEventListener('input',e=>{const x=e.target;if(x.id==='m-per')drawFor();if(x.dataset.lt!=null){links=links.filter(l=>!(l.t===x.dataset.lt&&l.i===+x.dataset.li));if(+x.value>0)links.push({t:x.dataset.lt,i:+x.dataset.li,a:r2(x.value)})}});
+    const upd=()=>{const k=ks.value;const sa=S.accounts[$('#m-acc').value];if(isSav(sa)&&!o)$('#m-dir').value=k==='transfer'?'out':k==='adjust'?$('#m-dir').value:'in';$('#w-to').hidden=k!=='transfer';$('#w-per').hidden=k!=='repay'&&k!=='payback';drawFor();$('#m-perl').textContent=k==='payback'?'Who are you paying back?':'Who paid you back?';if(k==='payback')$('#m-dir').value='out';$('#w-cat').hidden=k!=='normal';if(k==='repay')$('#m-dir').value='in';$('#w-sh').hidden=!(k==='normal'&&$('#m-dir').value==='out')};
     const setK=()=>{const a=S.accounts[$('#m-acc').value];const L=isSav(a)?KINDS.sav.filter(k=>k[0]!=='bonus'||a.type==='lisa'):isCard(a)?KINDS.card:KINDS.cur;const c=ks.value||kk;
       ks.innerHTML=L.map(([v,l])=>`<option value="${v}">${l}</option>`).join('');ks.value=L.some(k=>k[0]===c)?c:L[0][0];
       $('#m-to').innerHTML=D.A.filter(x=>x.id!==a?.id&&(!isSav(a)||isCard(x))).map(x=>`<option value="${x.id}"${x.id===t.to?' selected':''}>${esc(x.name)}</option>`).join('')+(isSav(a)?'':`<option value=""${o&&o.kind==='transfer'&&!o.to?' selected':''}>An account not in this app</option>`);
@@ -777,9 +800,9 @@ function openTxn(id,pre={}){
       const v=r2($('#m-amt').value);if(!(v>0)){toast('Enter an amount above zero',1);$('#m-amt').focus();return}
       const k=ks.value,dir=k==='repay'?'in':$('#m-dir').value;
       const n={...(o||{}),id:o?.id||nid(),acc:$('#m-acc').value,date:$('#m-date').value||today(),desc:$('#m-desc').value.trim(),amt:dir==='out'?-v:v,kind:k,note:$('#m-note').value.trim(),src:o?.src||'manual',ts:o?.ts||Date.now(),man:true,cat:''};
-      delete n.to;delete n.person;delete n.shares;
+      delete n.to;delete n.person;delete n.shares;if(k!=='repay')delete n.links;
       if(k==='transfer')n.to=$('#m-to').value;
-      if(k==='repay'||k==='payback'){const nm=$('#m-per').value.trim();if(!nm){toast(k==='repay'?'Add who paid you back':'Add who you\'re paying back',1);return}n.person=await personId(nm);if(k==='payback')n.amt=-v}
+      if(k==='repay'||k==='payback'){const nm=$('#m-per').value.trim();if(!nm){toast(k==='repay'?'Add who paid you back':'Add who you\'re paying back',1);return}if(k==='repay'&&links.length){if(sum(links.map(l=>l.a))>v+0.005){toast('The linked amounts add up to more than the payment',1);return}n.links=links}else delete n.links;n.person=await personId(nm);if(k==='payback')n.amt=-v}
       if(k==='normal'){n.cat=$('#m-cat').value;
         if(dir==='out'){const list=sh.filter(s=>String(s.name).trim()&&+s.a>0);if(sum(list.map(s=>s.a))>v+0.005){toast('The shares add up to more than the payment',1);return}
           if(sh.some(s=>+s.a>0&&!String(s.name).trim())){toast('Add a name for each share',1);return}
@@ -973,6 +996,7 @@ document.addEventListener('click',async e=>{
     case'bm':bm=addM(bm,+b.dataset.d);soon();break;case'bw':bw=addD(bw,7*b.dataset.d);soon();break;
     case'add-person':openPerson();break;case'edit-person':openPerson(id);break;
     case'add-iou':openIou(null,{name:b.dataset.n||''});break;
+    case'link-pay':openLink(id,+b.dataset.i);break;
     case'iou-settle':{const t=S.txns[id];if(t)put('txns',{...t,s:!t.s});break}
     case'pay-back':{const a=D.A.find(x=>x.type==='current')||D.A[0];const p=S.people[id];openTxn(null,{acc:a.id,kind:'payback',person:id,desc:'Paid back '+(p?.name||''),amt:-D.owed[id].mine});break}
     case'pd-off':pdOff=+b.dataset.o;soon();break;
